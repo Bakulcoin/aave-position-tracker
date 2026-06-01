@@ -107,6 +107,23 @@ function getRawPoolScreeningRejectReason(pool, s) {
   if (mcap > s.maxMcap) return `mcap ${mcap} above maxMcap ${s.maxMcap}`;
   if (holders == null || holders < s.minHolders) return `holders ${holders ?? "unknown"} below minHolders ${s.minHolders}`;
   if (volume == null || volume < s.minVolume) return `volume ${volume ?? "unknown"} below minVolume ${s.minVolume}`;
+
+  // Volume momentum — require volume to be growing vs prior window
+  if (s.minVolumeMomentumPct != null) {
+    const changePct = numeric(pool?.volume_change_pct);
+    if (changePct == null || changePct < s.minVolumeMomentumPct) {
+      return `volume momentum ${changePct != null ? changePct.toFixed(1) : "unknown"}% below minVolumeMomentumPct ${s.minVolumeMomentumPct}%`;
+    }
+  }
+
+  // SOL pairs only — quote token must be WSOL
+  if (s.solPairsOnly) {
+    const quoteMint = pool?.token_y?.address ?? pool?.quote_token_address ?? quote?.address ?? null;
+    const WSOL = "So11111111111111111111111111111111111111112";
+    if (quoteMint !== WSOL) {
+      return `not a SOL pair (quote mint: ${quoteMint?.slice(0, 8) ?? "unknown"})`;
+    }
+  }
   if (tvl == null || tvl < s.minTvl) return `TVL ${tvl ?? "unknown"} below minTvl ${s.minTvl}`;
   if (s.maxTvl != null && tvl > s.maxTvl) return `TVL ${tvl} above maxTvl ${s.maxTvl}`;
   if (binStep == null || binStep < s.minBinStep) return `bin_step ${binStep ?? "unknown"} below minBinStep ${s.minBinStep}`;
@@ -575,6 +592,21 @@ export async function getTopCandidates({ limit = 10 } = {}) {
       if (!isUsableVolatility(p.volatility)) {
         pushFilteredReason(filteredOut, p, `volatility ${p.volatility ?? "unknown"} is unusable`);
         return false;
+      }
+      if (config.screening.minVolumeMomentumPct != null) {
+        const changePct = Number(p.volume_change_pct);
+        if (!Number.isFinite(changePct) || changePct < config.screening.minVolumeMomentumPct) {
+          pushFilteredReason(filteredOut, p, `volume momentum ${Number.isFinite(changePct) ? changePct.toFixed(1) : "unknown"}% below threshold`);
+          return false;
+        }
+      }
+      if (config.screening.solPairsOnly) {
+        const WSOL = "So11111111111111111111111111111111111111112";
+        const quoteMint = p.quote?.mint ?? p.quote_mint ?? null;
+        if (quoteMint !== WSOL) {
+          pushFilteredReason(filteredOut, p, `not a SOL pair`);
+          return false;
+        }
       }
       if (occupiedPools.has(p.pool)) {
         pushFilteredReason(filteredOut, p, "already have an open position in this pool");

@@ -20,11 +20,14 @@ function numericConfig(value) {
 }
 
 const legacyBinsBelow = numericConfig(u.binsBelow);
-const configuredMinBinsBelow = numericConfig(u.minBinsBelow) ?? MIN_SAFE_BINS_BELOW;
+const isSinglePoolMode = Boolean(u.singlePoolMode);
+// Allow sub-35 bin ranges in single-pool mode (e.g. tight SOL-USDC scalp ranges)
+const effectiveMinSafeBins = isSinglePoolMode ? Math.max(5, numericConfig(u.minBinsBelow) ?? 10) : MIN_SAFE_BINS_BELOW;
+const configuredMinBinsBelow = numericConfig(u.minBinsBelow) ?? effectiveMinSafeBins;
 const configuredMaxBinsBelow = numericConfig(u.maxBinsBelow)
   ?? (legacyBinsBelow != null ? Math.max(legacyBinsBelow, configuredMinBinsBelow) : 69);
 const configuredDefaultBinsBelow = numericConfig(u.defaultBinsBelow) ?? legacyBinsBelow ?? configuredMaxBinsBelow;
-const strategyMinBinsBelow = Math.max(MIN_SAFE_BINS_BELOW, Math.round(configuredMinBinsBelow));
+const strategyMinBinsBelow = Math.max(effectiveMinSafeBins, Math.round(configuredMinBinsBelow));
 const strategyMaxBinsBelow = Math.max(strategyMinBinsBelow, Math.round(configuredMaxBinsBelow));
 const strategyDefaultBinsBelow = Math.max(
   strategyMinBinsBelow,
@@ -59,10 +62,20 @@ export const config = {
     maxDeployAmount: u.maxDeployAmount ?? 50,
   },
 
+  // ─── Single-Pool Mode ───────────────────
+  singlePool: {
+    enabled:    isSinglePoolMode,
+    targetPool: u.targetPool ?? null,
+    binsBelow:  numericConfig(u.singlePoolBinsBelow) ?? numericConfig(u.minBinsBelow) ?? 10,
+    binsAbove:  numericConfig(u.singlePoolBinsAbove) ?? 10,
+  },
+
   // ─── Pool Screening Thresholds ───────────
   screening: {
     excludeHighSupplyConcentration: u.excludeHighSupplyConcentration ?? true,
     minFeeActiveTvlRatio: u.minFeeActiveTvlRatio ?? 0.05,
+    solPairsOnly:       u.solPairsOnly       ?? false,
+    minVolumeMomentumPct: u.minVolumeMomentumPct != null ? Number(u.minVolumeMomentumPct) : null,
     minTvl:            u.minTvl            ?? 10_000,
     maxTvl:            u.maxTvl !== undefined ? u.maxTvl : 150_000,
     minVolume:         u.minVolume         ?? 500,
@@ -108,6 +121,8 @@ export const config = {
     takeProfitPct:         u.takeProfitPct         ?? u.takeProfitFeePct ?? 5,
     minFeePerTvl24h:       u.minFeePerTvl24h       ?? 7,
     minAgeBeforeYieldCheck: u.minAgeBeforeYieldCheck ?? 60, // minutes before low yield can trigger close
+    maxHoldMinutes:        u.maxHoldMinutes        ?? null, // force-close after N minutes regardless of PnL
+    relocateOnOOR:         u.relocateOnOOR         ?? false, // reopen at current active bin after OOR close
     minSolToOpen:          u.minSolToOpen          ?? 0.55,
     deployAmountSol:       u.deployAmountSol       ?? 0.5,
     gasReserve:            u.gasReserve            ?? 0.2,

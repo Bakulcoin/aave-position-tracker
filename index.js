@@ -244,18 +244,24 @@ export async function runManagementCycle({ silent = false } = {}) {
           }
           continue;
         }
-        exitMap.set(p.position, exit.reason);
+        // Preserve full exit object for RELOCATE; store reason string for all others
+        exitMap.set(p.position, exit.action === "RELOCATE" ? exit : exit.reason);
         log("state", `Exit alert for ${p.pair}: ${exit.reason}`);
       }
     }
 
     // ── Deterministic rule checks (no LLM) ──────────────────────────
-    // action: CLOSE | CLAIM | STAY | INSTRUCTION (needs LLM)
+    // action: CLOSE | CLAIM | STAY | INSTRUCTION | RELOCATE (needs LLM)
     const actionMap = new Map();
     for (const p of positionData) {
       // Hard exit — highest priority
       if (exitMap.has(p.position)) {
-        actionMap.set(p.position, { action: "CLOSE", rule: "exit", reason: exitMap.get(p.position) });
+        const exitInfo = exitMap.get(p.position);
+        if (typeof exitInfo === "object" && exitInfo.action === "RELOCATE") {
+          actionMap.set(p.position, { action: "RELOCATE", rule: "exit", reason: exitInfo.reason, pool: exitInfo.pool, strategy: exitInfo.strategy });
+        } else {
+          actionMap.set(p.position, { action: "CLOSE", rule: "exit", reason: exitInfo });
+        }
         continue;
       }
       // Instruction-set — pass to LLM, can't parse in JS
@@ -291,6 +297,7 @@ export async function runManagementCycle({ silent = false } = {}) {
       if (p.instruction) line += `\nNote: "${p.instruction}"`;
       if (act.action === "CLOSE" && act.rule === "exit") line += `\n⚡ Trailing TP: ${act.reason}`;
       if (act.action === "CLOSE" && act.rule && act.rule !== "exit") line += `\nRule ${act.rule}: ${act.reason}`;
+      if (act.action === "RELOCATE") line += `\n🔄 Relocate: ${act.reason}`;
       if (act.action === "CLAIM") line += `\n→ Claiming fees`;
       return line;
     });
@@ -315,15 +322,22 @@ export async function runManagementCycle({ silent = false } = {}) {
 
       const actionBlocks = actionPositions.map((p) => {
         const act = actionMap.get(p.position);
+        const relocateDetail = act.action === "RELOCATE"
+          ? ` — pool: ${act.pool}, strategy: ${act.strategy ?? "bid_ask"}`
+          : "";
         return [
           `POSITION: ${p.pair} (${p.position})`,
           `  pool: ${p.pool}`,
-          `  action: ${act.action}${act.rule && act.rule !== "exit" ? ` — Rule ${act.rule}: ${act.reason}` : ""}${act.rule === "exit" ? ` — ⚡ Trailing TP: ${act.reason}` : ""}`,
+          `  action: ${act.action}${act.rule && act.rule !== "exit" ? ` — Rule ${act.rule}: ${act.reason}` : ""}${act.rule === "exit" && act.action !== "RELOCATE" ? ` — ⚡ ${act.reason}` : ""}${relocateDetail}`,
           `  pnl_pct: ${p.pnl_pct}% | unclaimed_fees: ${cur}${p.unclaimed_fees_usd} | value: ${cur}${p.total_value_usd} | fee_per_tvl_24h: ${p.fee_per_tvl_24h ?? "?"}%`,
           `  bins: lower=${p.lower_bin} upper=${p.upper_bin} active=${p.active_bin} | oor_minutes: ${p.minutes_out_of_range ?? 0}`,
           p.instruction ? `  instruction: "${p.instruction}"` : null,
         ].filter(Boolean).join("\n");
       }).join("\n\n");
+
+      const singlePoolBins = config.singlePool.enabled
+        ? `bins_below=${config.singlePool.binsBelow}, bins_above=${config.singlePool.binsAbove}`
+        : `bins_below=${config.strategy.defaultBinsBelow}, bins_above=0`;
 
       const { content } = await agentLoop(`
 MANAGEMENT ACTION REQUIRED — ${actionPositions.length} position(s)
@@ -335,8 +349,9 @@ RULES:
 - CLAIM: call claim_fees with position address
 - INSTRUCTION: evaluate the instruction condition. If met → close_position. If not → HOLD, do nothing.
 - ⚡ exit alerts: close immediately, no exceptions
+- RELOCATE: call close_position on the position, then immediately call deploy_position on the same pool with strategy=bid_ask, ${singlePoolBins}. This reopens the range centered at the current active bin.
 
-Execute the required actions. Do NOT re-evaluate CLOSE/CLAIM — rules already applied. Just execute.
+Execute the required actions. Do NOT re-evaluate CLOSE/CLAIM/RELOCATE — rules already applied. Just execute.
 After executing, write a brief one-line result per position.
       `, config.llm.maxSteps, [], "MANAGER", config.llm.managementModel, 2048, {
         onToolStart: async ({ name }) => { await liveMessage?.toolStart(name); },
@@ -374,6 +389,97 @@ After executing, write a brief one-line result per position.
     }
   }
   return mgmtReport;
+}
+
+/**
+ * Single-pool entry check — used instead of runScreeningCycle when singlePoolMode is on.
+ * Fetches live data for the fixed target pool and lets the LLM decide whether to enter.
+ */
+export async function runSinglePoolEntryCheck({ silent = false } = {}) {
+  if (_screeningBusy) {
+    log("cron", "Entry check skipped — previous cycle still running");
+    return null;
+  }
+  _screeningBusy = true;
+  _screeningLastTriggered = Date.now();
+
+  let liveMessage = null;
+  let report = null;
+  try {
+    const [prePositions, preBalance] = await Promise.all([
+      getMyPositions({ force: true }),
+      getWalletBalances(),
+    ]);
+
+    if (prePositions.total_positions >= config.risk.maxPositions) {
+      log("cron", `Entry check skipped — max positions (${prePositions.total_positions}/${config.risk.maxPositions})`);
+      _screeningBusy = false;
+      return `Entry check skipped — max positions (${prePositions.total_positions}/${config.risk.maxPositions})`;
+    }
+
+    const minRequired = config.management.deployAmountSol + config.management.gasReserve;
+    const isDryRun = process.env.DRY_RUN === "true";
+    if (!isDryRun && preBalance.sol < minRequired) {
+      log("cron", `Entry check skipped — insufficient SOL (${preBalance.sol.toFixed(3)} < ${minRequired})`);
+      _screeningBusy = false;
+      return `Entry check skipped — insufficient SOL`;
+    }
+
+    // Skip if already in this pool
+    const alreadyIn = prePositions.positions?.some(p => p.pool === config.singlePool.targetPool);
+    if (alreadyIn) {
+      log("cron", "Entry check skipped — already in target pool");
+      _screeningBusy = false;
+      return "Entry check skipped — already in target pool";
+    }
+
+    if (!silent && telegramEnabled()) {
+      liveMessage = await createLiveMessage("🎯 SOL/USDC Entry Check", "Analyzing pool...");
+    }
+
+    timers.screeningLastRun = Date.now();
+    const deployAmount = computeDeployAmount(preBalance.sol);
+    const binsBelow = config.singlePool.binsBelow;
+    const binsAbove = config.singlePool.binsAbove;
+
+    log("cron", `Starting single-pool entry check [pool: ${config.singlePool.targetPool}] [model: ${config.llm.screeningModel}]`);
+
+    const { content } = await agentLoop(`
+SINGLE-POOL ENTRY CHECK
+
+Target pool: ${config.singlePool.targetPool}
+SOL balance: ${preBalance.sol.toFixed(3)} | Deploy amount: ${deployAmount} SOL
+Open positions: ${prePositions.total_positions}/${config.risk.maxPositions}
+
+STEPS:
+1. Call get_active_bin for pool ${config.singlePool.targetPool} to get current price and active bin.
+2. Call get_pool_detail for pool ${config.singlePool.targetPool} to get fee/TVL, volume, TVL.
+3. Decide whether to enter NOW based on:
+   - Is fee/TVL attractive (above ${config.screening.minFeeActiveTvlRatio}%)?
+   - Is volume active and trending up?
+   - Is price in a favorable range (not at local extreme)?
+   Skip if market conditions are unfavorable.
+4. If entering: call deploy_position with:
+   pool_address=${config.singlePool.targetPool}, strategy=bid_ask
+   bins_below=${binsBelow}, bins_above=${binsAbove}, amount_y=${deployAmount}
+5. Report your decision with a brief reason.
+    `, config.llm.maxSteps, [], "SCREENER", config.llm.screeningModel, 2048, {
+      onToolStart: async ({ name }) => { await liveMessage?.toolStart(name); },
+      onToolFinish: async ({ name, result, success }) => { await liveMessage?.toolFinish(name, result, success); },
+    });
+
+    report = content;
+  } catch (error) {
+    log("cron_error", `Single-pool entry check failed: ${error.message}`);
+    report = `Entry check failed: ${error.message}`;
+  } finally {
+    _screeningBusy = false;
+    if (!silent && telegramEnabled() && report) {
+      if (liveMessage) await liveMessage.finalize(stripThink(report)).catch(() => {});
+      else sendMessage(`🎯 SOL/USDC Entry Check\n\n${stripThink(report)}`).catch(() => {});
+    }
+  }
+  return report;
 }
 
 export async function runScreeningCycle({ silent = false } = {}) {
@@ -734,7 +840,11 @@ export function startCronJobs() {
     await runManagementCycle();
   });
 
-  const screenTask = cron.schedule(`*/${Math.max(1, config.schedule.screeningIntervalMin)} * * * *`, runScreeningCycle);
+  const screenFn = config.singlePool.enabled ? runSinglePoolEntryCheck : runScreeningCycle;
+  if (config.singlePool.enabled) {
+    log("cron", `Single-pool mode — entry checks every ${config.schedule.screeningIntervalMin}m on pool ${config.singlePool.targetPool}`);
+  }
+  const screenTask = cron.schedule(`*/${Math.max(1, config.schedule.screeningIntervalMin)} * * * *`, screenFn);
 
   const healthTask = cron.schedule(`0 * * * *`, async () => {
     if (_managementBusy) return;

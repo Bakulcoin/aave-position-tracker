@@ -1,5 +1,12 @@
 {
   "preset": "custom",
+
+  "_comment_single_pool": "Set singlePoolMode=true to target one fixed pool instead of running pool discovery",
+  "singlePoolMode": false,
+  "targetPool": "",
+  "singlePoolBinsBelow": 10,
+  "singlePoolBinsAbove": 10,
+
   "rpcUrl": "https://pump.helius-rpc.com",
   "llmBaseUrl": "",
   "llmApiKey": "",
@@ -33,6 +40,8 @@
   "maxBinStep": 125,
   "minFeeActiveTvlRatio": 0.05,
   "minTokenFeesSol": 30,
+  "solPairsOnly": false,
+  "minVolumeMomentumPct": null,
   "useDiscordSignals": false,
   "discordSignalMode": "merge",
   "avoidPvpSymbols": true,
@@ -50,6 +59,8 @@
   "autoSwapAfterClaim": false,
   "outOfRangeBinsToClose": 10,
   "outOfRangeWaitMinutes": 30,
+  "maxHoldMinutes": null,
+  "relocateOnOOR": false,
   "oorCooldownTriggerCount": 3,
   "oorCooldownHours": 12,
   "minVolumeToRebalance": 1000,

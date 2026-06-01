@@ -436,9 +436,13 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   if (pos.out_of_range_since) {
     const minutesOOR = Math.floor((Date.now() - new Date(pos.out_of_range_since).getTime()) / 60000);
     if (minutesOOR >= mgmtConfig.outOfRangeWaitMinutes) {
+      const action = mgmtConfig.relocateOnOOR ? "RELOCATE" : "OUT_OF_RANGE";
       return {
-        action: "OUT_OF_RANGE",
-        reason: `Out of range for ${minutesOOR}m (limit: ${mgmtConfig.outOfRangeWaitMinutes}m)`,
+        action,
+        reason: `Out of range for ${minutesOOR}m (limit: ${mgmtConfig.outOfRangeWaitMinutes}m)${mgmtConfig.relocateOnOOR ? " — relocating to current price" : ""}`,
+        pool: pos.pool,
+        strategy: pos.strategy,
+        bin_step: pos.bin_step,
       };
     }
   }
@@ -456,6 +460,17 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
       action: "LOW_YIELD",
       reason: `Low yield: fee/TVL ${fee_per_tvl_24h.toFixed(2)}% < min ${mgmtConfig.minFeePerTvl24h}% (age: ${age_minutes ?? "?"}m)`,
     };
+  }
+
+  // ── Max hold time ──────────────────────────────────────────────
+  if (mgmtConfig.maxHoldMinutes != null) {
+    const ageMinutes = Math.floor((Date.now() - new Date(pos.deployed_at).getTime()) / 60000);
+    if (ageMinutes >= mgmtConfig.maxHoldMinutes) {
+      return {
+        action: "MAX_HOLD_TIME",
+        reason: `Max hold time: ${ageMinutes}m >= ${mgmtConfig.maxHoldMinutes}m`,
+      };
+    }
   }
 
   return null;
